@@ -1,0 +1,48 @@
+version: '3.8'
+
+services:
+  builder-ca:
+    build: .
+    environment:
+      - AWS_REGION=us-east-1
+      - KMS_KEY_ID=${KMS_KEY_ID}
+      - CA_CERT_FILE=/data/ca-cert.pem
+      - TRUST_POLICIES_FILE=/app/configs/policies.json
+      - PORT=8080
+      # AWS credentials - use IAM role in production
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
+      - AWS_SESSION_TOKEN=${AWS_SESSION_TOKEN:-}
+    ports:
+      - "8080:8080"
+    volumes:
+      - ca-data:/data
+      - ./configs:/app/configs:ro
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Example BuildKit daemon configured for mTLS
+  buildkitd:
+    image: moby/buildkit:latest
+    privileged: true
+    ports:
+      - "8443:8443"
+    volumes:
+      - ca-data:/certs:ro
+      - buildkit-data:/var/lib/buildkit
+    command:
+      - --addr
+      - tcp://0.0.0.0:8443
+      - --tlscert=/certs/buildkitd-cert.pem
+      - --tlskey=/certs/buildkitd-key.pem
+      - --tlscacert=/certs/ca-cert.pem
+      - --tlsverify
+    restart: unless-stopped
+
+volumes:
+  ca-data:
+  buildkit-data:

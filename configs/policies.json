@@ -1,0 +1,60 @@
+{
+  "trust_policies": [
+    {
+      "name": "GitHub Actions - Production",
+      "issuer": "https://token.actions.githubusercontent.com",
+      "audience": ["https://github.com/your-org"],
+      "required_claims": {
+        "repository": "your-org/your-repo",
+        "ref": "refs/heads/main",
+        "environment": "production"
+      },
+      "permissions": ["build", "push", "deploy"]
+    },
+    {
+      "name": "GitHub Actions - Development",
+      "issuer": "https://token.actions.githubusercontent.com",
+      "required_claims": {
+        "repository": "your-org/your-repo",
+        "ref": "refs/heads/dev*"
+      },
+      "permissions": ["build", "push"]
+    },
+    {
+      "name": "Buildkite - Production Pipelines",
+      "issuer": "https://oidc.buildkite.com/your-org",
+      "required_claims": {
+        "organization_slug": "your-org",
+        "pipeline_slug": ["deploy-prod", "release-pipeline"],
+        "build_branch": "main"
+      },
+      "permissions": ["build", "push", "deploy"]
+    },
+    {
+      "name": "Buildkite - Development",
+      "issuer": "https://oidc.buildkite.com/your-org",
+      "required_claims": {
+        "organization_slug": "your-org"
+      },
+      "permissions": ["build"]
+    },
+    {
+      "name": "GitLab CI - Group Projects",
+      "issuer": "https://gitlab.com",
+      "required_claims": {
+        "project_path": "your-group/*",
+        "ref_protected": "true"
+      },
+      "permissions": ["build", "push"]
+    },
+    {
+      "name": "CircleCI - Approved Contexts",
+      "issuer": "https://oidc.circleci.com/org/YOUR-ORG-ID",
+      "required_claims": {
+        "oidc.circleci.com/project-id": ["project-1-id", "project-2-id"],
+        "oidc.circleci.com/context-ids": "*approved-context*"
+      },
+      "permissions": ["build"]
+    }
+  ]
+}

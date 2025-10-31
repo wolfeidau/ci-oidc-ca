@@ -1,0 +1,291 @@
+package auth
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+
+	"github.com/coreos/go-oidc/v3/oidc"
+	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
+	"go.uber.org/zap"
+)
+
+// OIDCValidator handles OIDC token validation
+type OIDCValidator struct {
+	providers map[string]*oidc.Provider // issuer URL -> provider
+	policies  []TrustPolicy
+	logger    *zap.Logger
+}
+
+// TrustPolicy defines which OIDC tokens to trust based on claims
+type TrustPolicy struct {
+	Name           string                 `json:"name"`
+	Issuer         string                 `json:"issuer"`
+	Audience       []string               `json:"audience,omitempty"`
+	RequiredClaims map[string]interface{} `json:"required_claims"`
+	Permissions    []string               `json:"permissions"`
+}
+
+// ValidatedClaims contains the validated OIDC claims
+type ValidatedClaims struct {
+	Issuer     string                 `json:"iss"`
+	Subject    string                 `json:"sub"`
+	Audience   []string               `json:"aud"`
+	Repository string                 `json:"repository,omitempty"`
+	Pipeline   string                 `json:"pipeline_slug,omitempty"`
+	Ref        string                 `json:"ref,omitempty"`
+	JobID      string                 `json:"job_workflow_ref,omitempty"`
+	Raw        map[string]interface{} `json:"-"`
+}
+
+// NewOIDCValidator creates a new OIDC validator
+func NewOIDCValidator(ctx context.Context, policies []TrustPolicy, logger *zap.Logger) (*OIDCValidator, error) {
+	validator := &OIDCValidator{
+		providers: make(map[string]*oidc.Provider),
+		policies:  policies,
+		logger:    logger,
+	}
+
+	// Initialize OIDC providers for each unique issuer
+	for _, policy := range policies {
+		if _, exists := validator.providers[policy.Issuer]; !exists {
+			provider, err := oidc.NewProvider(ctx, policy.Issuer)
+			if err != nil {
+				return nil, fmt.Errorf("failed to create OIDC provider for %s: %w", policy.Issuer, err)
+			}
+			validator.providers[policy.Issuer] = provider
+			logger.Info("OIDC provider initialized", zap.String("issuer", policy.Issuer))
+		}
+	}
+
+	return validator, nil
+}
+
+// ValidateToken validates an OIDC token against configured policies
+func (v *OIDCValidator) ValidateToken(ctx context.Context, token string) (*ValidatedClaims, error) {
+	// Parse token without verification first to get issuer
+	unverifiedToken, _, err := jwt.NewParser().ParseUnverified(token, jwt.MapClaims{})
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse token: %w", err)
+	}
+
+	claims, ok := unverifiedToken.Claims.(jwt.MapClaims)
+	if !ok {
+		return nil, fmt.Errorf("invalid token claims")
+	}
+
+	issuer, ok := claims["iss"].(string)
+	if !ok {
+		return nil, fmt.Errorf("missing issuer claim")
+	}
+
+	// Get the provider for this issuer
+	provider, exists := v.providers[issuer]
+	if !exists {
+		return nil, fmt.Errorf("untrusted issuer: %s", issuer)
+	}
+
+	// Create a verifier for token validation
+	// Note: In production, you'd want to configure audience based on your service
+	verifier := provider.Verifier(&oidc.Config{
+		SkipClientIDCheck: true, // We'll check audiences against policies
+	})
+
+	// Verify the token
+	idToken, err := verifier.Verify(ctx, token)
+	if err != nil {
+		return nil, fmt.Errorf("failed to verify token: %w", err)
+	}
+
+	// Extract claims
+	var rawClaims map[string]interface{}
+	if err := idToken.Claims(&rawClaims); err != nil {
+		return nil, fmt.Errorf("failed to extract claims: %w", err)
+	}
+
+	// Build validated claims
+	validatedClaims := &ValidatedClaims{
+		Issuer:  issuer,
+		Subject: idToken.Subject,
+		Raw:     rawClaims,
+	}
+
+	// Extract audience
+	if aud, ok := rawClaims["aud"].([]interface{}); ok {
+		for _, a := range aud {
+			if audStr, ok := a.(string); ok {
+				validatedClaims.Audience = append(validatedClaims.Audience, audStr)
+			}
+		}
+	} else if aud, ok := rawClaims["aud"].(string); ok {
+		validatedClaims.Audience = []string{aud}
+	}
+
+	// Extract common CI/CD claims
+	if repo, ok := rawClaims["repository"].(string); ok {
+		validatedClaims.Repository = repo
+	}
+	if pipeline, ok := rawClaims["pipeline_slug"].(string); ok {
+		validatedClaims.Pipeline = pipeline
+	}
+	if ref, ok := rawClaims["ref"].(string); ok {
+		validatedClaims.Ref = ref
+	}
+	if jobID, ok := rawClaims["job_workflow_ref"].(string); ok {
+		validatedClaims.JobID = jobID
+	}
+
+	// Check against trust policies
+	if err := v.checkTrustPolicies(validatedClaims); err != nil {
+		return nil, fmt.Errorf("token does not match any trust policy: %w", err)
+	}
+
+	v.logger.Info("Token validated successfully",
+		zap.String("issuer", validatedClaims.Issuer),
+		zap.String("subject", validatedClaims.Subject),
+		zap.String("repository", validatedClaims.Repository),
+	)
+
+	return validatedClaims, nil
+}
+
+// checkTrustPolicies verifies if the claims match any trust policy
+func (v *OIDCValidator) checkTrustPolicies(claims *ValidatedClaims) error {
+	for _, policy := range v.policies {
+		if policy.Issuer != claims.Issuer {
+			continue
+		}
+
+		// Check audience if specified
+		if len(policy.Audience) > 0 {
+			audMatch := false
+			for _, policyAud := range policy.Audience {
+				for _, claimAud := range claims.Audience {
+					if policyAud == claimAud {
+						audMatch = true
+						break
+					}
+				}
+			}
+			if !audMatch {
+				continue
+			}
+		}
+
+		// Check required claims
+		allMatch := true
+		for key, expectedValue := range policy.RequiredClaims {
+			actualValue, exists := claims.Raw[key]
+			if !exists {
+				allMatch = false
+				break
+			}
+
+			// Handle different types of matching
+			if !v.claimMatches(actualValue, expectedValue) {
+				allMatch = false
+				break
+			}
+		}
+
+		if allMatch {
+			v.logger.Debug("Token matched trust policy", zap.String("policy", policy.Name))
+			return nil
+		}
+	}
+
+	return fmt.Errorf("no matching trust policy found")
+}
+
+// claimMatches checks if a claim value matches the expected value
+func (v *OIDCValidator) claimMatches(actual, expected interface{}) bool {
+	// Convert both to strings for comparison
+	actualStr := fmt.Sprintf("%v", actual)
+
+	switch exp := expected.(type) {
+	case string:
+		// Exact match or prefix match (e.g., "refs/heads/*")
+		if strings.HasSuffix(exp, "*") {
+			prefix := strings.TrimSuffix(exp, "*")
+			return strings.HasPrefix(actualStr, prefix)
+		}
+		return actualStr == exp
+	case []interface{}:
+		// Match any value in the list
+		for _, e := range exp {
+			if v.claimMatches(actual, e) {
+				return true
+			}
+		}
+		return false
+	default:
+		expectedStr := fmt.Sprintf("%v", expected)
+		return actualStr == expectedStr
+	}
+}
+
+// Middleware creates a Gin middleware for OIDC validation
+func (v *OIDCValidator) Middleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		// Extract token from Authorization header
+		authHeader := c.GetHeader("Authorization")
+		if authHeader == "" {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "missing authorization header"})
+			c.Abort()
+			return
+		}
+
+		// Remove "Bearer " prefix
+		token := strings.TrimPrefix(authHeader, "Bearer ")
+		if token == authHeader {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid authorization header format"})
+			c.Abort()
+			return
+		}
+
+		// Validate token
+		claims, err := v.ValidateToken(c.Request.Context(), token)
+		if err != nil {
+			v.logger.Error("Token validation failed", zap.Error(err))
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid token"})
+			c.Abort()
+			return
+		}
+
+		// Store claims in context for later use
+		c.Set("oidc_claims", claims)
+		c.Next()
+	}
+}
+
+// GetClaims retrieves validated OIDC claims from Gin context
+func GetClaims(c *gin.Context) (*ValidatedClaims, bool) {
+	claims, exists := c.Get("oidc_claims")
+	if !exists {
+		return nil, false
+	}
+	validatedClaims, ok := claims.(*ValidatedClaims)
+	return validatedClaims, ok
+}
+
+// LoadPoliciesFromFile loads trust policies from a JSON file
+func LoadPoliciesFromFile(filename string) ([]TrustPolicy, error) {
+	data, err := os.ReadFile(filename)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read policies file: %w", err)
+	}
+
+	var config struct {
+		TrustPolicies []TrustPolicy `json:"trust_policies"`
+	}
+
+	if err := json.Unmarshal(data, &config); err != nil {
+		return nil, fmt.Errorf("failed to parse policies file: %w", err)
+	}
+
+	return config.TrustPolicies, nil
+}
