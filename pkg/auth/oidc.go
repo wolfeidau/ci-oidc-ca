@@ -4,46 +4,47 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
-	"go.uber.org/zap"
 )
 
 // OIDCValidator handles OIDC token validation
 type OIDCValidator struct {
 	providers map[string]*oidc.Provider // issuer URL -> provider
 	policies  []TrustPolicy
-	logger    *zap.Logger
+	logger    *slog.Logger
 }
 
 // TrustPolicy defines which OIDC tokens to trust based on claims
 type TrustPolicy struct {
-	Name           string                 `json:"name"`
-	Issuer         string                 `json:"issuer"`
-	Audience       []string               `json:"audience,omitempty"`
-	RequiredClaims map[string]interface{} `json:"required_claims"`
-	Permissions    []string               `json:"permissions"`
+	Name           string         `json:"name"`
+	Issuer         string         `json:"issuer"`
+	Audience       []string       `json:"audience,omitempty"`
+	RequiredClaims map[string]any `json:"required_claims"`
+	Permissions    []string       `json:"permissions"`
 }
 
 // ValidatedClaims contains the validated OIDC claims
 type ValidatedClaims struct {
-	Issuer     string                 `json:"iss"`
-	Subject    string                 `json:"sub"`
-	Audience   []string               `json:"aud"`
-	Repository string                 `json:"repository,omitempty"`
-	Pipeline   string                 `json:"pipeline_slug,omitempty"`
-	Ref        string                 `json:"ref,omitempty"`
-	JobID      string                 `json:"job_workflow_ref,omitempty"`
-	Raw        map[string]interface{} `json:"-"`
+	Issuer     string         `json:"iss"`
+	Subject    string         `json:"sub"`
+	Audience   []string       `json:"aud"`
+	Repository string         `json:"repository,omitempty"`
+	Pipeline   string         `json:"pipeline_slug,omitempty"`
+	Ref        string         `json:"ref,omitempty"`
+	JobID      string         `json:"job_workflow_ref,omitempty"`
+	Raw        map[string]any `json:"-"`
 }
 
 // NewOIDCValidator creates a new OIDC validator
-func NewOIDCValidator(ctx context.Context, policies []TrustPolicy, logger *zap.Logger) (*OIDCValidator, error) {
+func NewOIDCValidator(ctx context.Context, policies []TrustPolicy, logger *slog.Logger) (*OIDCValidator, error) {
 	validator := &OIDCValidator{
 		providers: make(map[string]*oidc.Provider),
 		policies:  policies,
@@ -58,7 +59,7 @@ func NewOIDCValidator(ctx context.Context, policies []TrustPolicy, logger *zap.L
 				return nil, fmt.Errorf("failed to create OIDC provider for %s: %w", policy.Issuer, err)
 			}
 			validator.providers[policy.Issuer] = provider
-			logger.Info("OIDC provider initialized", zap.String("issuer", policy.Issuer))
+			logger.Info("OIDC provider initialized", "issuer", policy.Issuer)
 		}
 	}
 
@@ -89,20 +90,45 @@ func (v *OIDCValidator) ValidateToken(ctx context.Context, token string) (*Valid
 		return nil, fmt.Errorf("untrusted issuer: %s", issuer)
 	}
 
-	// Create a verifier for token validation
-	// Note: In production, you'd want to configure audience based on your service
-	verifier := provider.Verifier(&oidc.Config{
-		SkipClientIDCheck: true, // We'll check audiences against policies
-	})
+	// Find matching policies for this issuer to get allowed audiences
+	var allowedAudiences []string
+	for _, policy := range v.policies {
+		if policy.Issuer == issuer {
+			allowedAudiences = append(allowedAudiences, policy.Audience...)
+		}
+	}
 
-	// Verify the token
-	idToken, err := verifier.Verify(ctx, token)
-	if err != nil {
-		return nil, fmt.Errorf("failed to verify token: %w", err)
+	// Verify the token with audience validation
+	// We'll try each allowed audience until one works
+	var idToken *oidc.IDToken
+	var lastErr error
+
+	if len(allowedAudiences) == 0 {
+		// If no audiences specified in policies, we must skip the check
+		// but this should be documented as a security risk
+		verifier := provider.Verifier(&oidc.Config{
+			SkipClientIDCheck: true,
+		})
+		idToken, lastErr = verifier.Verify(ctx, token)
+	} else {
+		// Try each allowed audience
+		for _, aud := range allowedAudiences {
+			verifier := provider.Verifier(&oidc.Config{
+				ClientID: aud,
+			})
+			idToken, lastErr = verifier.Verify(ctx, token)
+			if lastErr == nil {
+				break
+			}
+		}
+	}
+
+	if lastErr != nil {
+		return nil, fmt.Errorf("failed to verify token: %w", lastErr)
 	}
 
 	// Extract claims
-	var rawClaims map[string]interface{}
+	var rawClaims map[string]any
 	if err := idToken.Claims(&rawClaims); err != nil {
 		return nil, fmt.Errorf("failed to extract claims: %w", err)
 	}
@@ -115,7 +141,7 @@ func (v *OIDCValidator) ValidateToken(ctx context.Context, token string) (*Valid
 	}
 
 	// Extract audience
-	if aud, ok := rawClaims["aud"].([]interface{}); ok {
+	if aud, ok := rawClaims["aud"].([]any); ok {
 		for _, a := range aud {
 			if audStr, ok := a.(string); ok {
 				validatedClaims.Audience = append(validatedClaims.Audience, audStr)
@@ -145,9 +171,9 @@ func (v *OIDCValidator) ValidateToken(ctx context.Context, token string) (*Valid
 	}
 
 	v.logger.Info("Token validated successfully",
-		zap.String("issuer", validatedClaims.Issuer),
-		zap.String("subject", validatedClaims.Subject),
-		zap.String("repository", validatedClaims.Repository),
+		"issuer", validatedClaims.Issuer,
+		"subject", validatedClaims.Subject,
+		"repository", validatedClaims.Repository,
 	)
 
 	return validatedClaims, nil
@@ -164,11 +190,8 @@ func (v *OIDCValidator) checkTrustPolicies(claims *ValidatedClaims) error {
 		if len(policy.Audience) > 0 {
 			audMatch := false
 			for _, policyAud := range policy.Audience {
-				for _, claimAud := range claims.Audience {
-					if policyAud == claimAud {
-						audMatch = true
-						break
-					}
+				if slices.Contains(claims.Audience, policyAud) {
+					audMatch = true
 				}
 			}
 			if !audMatch {
@@ -193,7 +216,7 @@ func (v *OIDCValidator) checkTrustPolicies(claims *ValidatedClaims) error {
 		}
 
 		if allMatch {
-			v.logger.Debug("Token matched trust policy", zap.String("policy", policy.Name))
+			v.logger.Debug("Token matched trust policy", "policy", policy.Name)
 			return nil
 		}
 	}
@@ -202,7 +225,7 @@ func (v *OIDCValidator) checkTrustPolicies(claims *ValidatedClaims) error {
 }
 
 // claimMatches checks if a claim value matches the expected value
-func (v *OIDCValidator) claimMatches(actual, expected interface{}) bool {
+func (v *OIDCValidator) claimMatches(actual, expected any) bool {
 	// Convert both to strings for comparison
 	actualStr := fmt.Sprintf("%v", actual)
 
@@ -214,7 +237,7 @@ func (v *OIDCValidator) claimMatches(actual, expected interface{}) bool {
 			return strings.HasPrefix(actualStr, prefix)
 		}
 		return actualStr == exp
-	case []interface{}:
+	case []any:
 		// Match any value in the list
 		for _, e := range exp {
 			if v.claimMatches(actual, e) {
@@ -250,7 +273,7 @@ func (v *OIDCValidator) Middleware() gin.HandlerFunc {
 		// Validate token
 		claims, err := v.ValidateToken(c.Request.Context(), token)
 		if err != nil {
-			v.logger.Error("Token validation failed", zap.Error(err))
+			v.logger.Error("Token validation failed", "error", err)
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid token"})
 			c.Abort()
 			return

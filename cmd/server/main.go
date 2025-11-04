@@ -2,12 +2,7 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/x509"
-	"crypto/x509/pkix"
-	"encoding/pem"
-	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"time"
@@ -16,17 +11,14 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 	"github.com/aws/aws-sdk-go-v2/service/kms/types"
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
-	"go.uber.org/zap"
-
-	"github.com/example/docker-builder-ca/pkg/auth"
-	"github.com/example/docker-builder-ca/pkg/ca"
+	"github.com/wolfeidau/ci-oidc-ca/pkg/auth"
+	"github.com/wolfeidau/ci-oidc-ca/pkg/ca"
 )
 
 type Server struct {
 	ca        *ca.CertificateAuthority
 	validator *auth.OIDCValidator
-	logger    *zap.Logger
+	logger    *slog.Logger
 }
 
 // CertificateRequest represents a request for a new certificate
@@ -50,16 +42,15 @@ type HealthResponse struct {
 
 func main() {
 	// Initialize logger
-	logger, err := zap.NewProduction()
-	if err != nil {
-		panic(fmt.Sprintf("Failed to initialize logger: %v", err))
-	}
-	defer logger.Sync()
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+	}))
 
 	// Load configuration
 	kmsKeyID := os.Getenv("KMS_KEY_ID")
 	if kmsKeyID == "" {
-		logger.Fatal("KMS_KEY_ID environment variable is required")
+		logger.Error("KMS_KEY_ID environment variable is required")
+		os.Exit(1)
 	}
 
 	policiesFile := os.Getenv("TRUST_POLICIES_FILE")
@@ -71,7 +62,8 @@ func main() {
 	ctx := context.Background()
 	awsCfg, err := config.LoadDefaultConfig(ctx)
 	if err != nil {
-		logger.Fatal("Failed to load AWS config", zap.Error(err))
+		logger.Error("Failed to load AWS config", "error", err)
+		os.Exit(1)
 	}
 	kmsClient := kms.NewFromConfig(awsCfg)
 
@@ -81,7 +73,7 @@ func main() {
 	if caCertFile != "" {
 		caCertPEM, err = os.ReadFile(caCertFile)
 		if err != nil {
-			logger.Warn("Failed to load CA certificate, will create self-signed", zap.Error(err))
+			logger.Warn("Failed to load CA certificate, will create self-signed", "error", err)
 		}
 	}
 
@@ -94,13 +86,14 @@ func main() {
 		Logger:       logger,
 	})
 	if err != nil {
-		logger.Fatal("Failed to initialize CA", zap.Error(err))
+		logger.Error("Failed to initialize CA", "error", err)
+		os.Exit(1)
 	}
 
 	// Save CA certificate if newly created
 	if caCertFile != "" && len(caCertPEM) == 0 {
-		if err := os.WriteFile(caCertFile, certAuthority.GetCACertificate(), 0644); err != nil {
-			logger.Error("Failed to save CA certificate", zap.Error(err))
+		if err := os.WriteFile(caCertFile, certAuthority.GetCACertificate(), 0600); err != nil {
+			logger.Error("Failed to save CA certificate", "error", err)
 		}
 	}
 
@@ -108,14 +101,15 @@ func main() {
 	policies, err := auth.LoadPoliciesFromFile(policiesFile)
 	if err != nil {
 		// Use default policies if file doesn't exist
-		logger.Warn("Failed to load policies file, using defaults", zap.Error(err))
+		logger.Warn("Failed to load policies file, using defaults", "error", err)
 		policies = getDefaultPolicies()
 	}
 
 	// Initialize OIDC validator
 	oidcValidator, err := auth.NewOIDCValidator(ctx, policies, logger)
 	if err != nil {
-		logger.Fatal("Failed to initialize OIDC validator", zap.Error(err))
+		logger.Error("Failed to initialize OIDC validator", "error", err)
+		os.Exit(1)
 	}
 
 	// Create server
@@ -139,7 +133,6 @@ func main() {
 	protected.Use(oidcValidator.Middleware())
 	{
 		protected.POST("/certificates", server.handleIssueCertificate)
-		protected.GET("/certificates/generate-csr", server.handleGenerateCSR)
 	}
 
 	// Start server
@@ -148,9 +141,10 @@ func main() {
 		port = "8080"
 	}
 
-	logger.Info("Starting server", zap.String("port", port))
+	logger.Info("Starting server", "port", port)
 	if err := r.Run(":" + port); err != nil {
-		logger.Fatal("Failed to start server", zap.Error(err))
+		logger.Error("Failed to start server", "error", err)
+		os.Exit(1)
 	}
 }
 
@@ -194,7 +188,7 @@ func (s *Server) handleIssueCertificate(c *gin.Context) {
 	// Issue certificate
 	certPEM, err := s.ca.IssueClientCertificate(c.Request.Context(), []byte(req.CSR), caClaims)
 	if err != nil {
-		s.logger.Error("Failed to issue certificate", zap.Error(err))
+		s.logger.Error("Failed to issue certificate", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to issue certificate"})
 		return
 	}
@@ -209,55 +203,13 @@ func (s *Server) handleIssueCertificate(c *gin.Context) {
 	})
 
 	s.logger.Info("Certificate issued",
-		zap.String("subject", claims.Subject),
-		zap.String("repository", claims.Repository),
+		"subject", claims.Subject,
+		"repository", claims.Repository,
 	)
 }
 
-// handleGenerateCSR generates a CSR for testing purposes
-func (s *Server) handleGenerateCSR(c *gin.Context) {
-	// Generate a new RSA key pair
-	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate key"})
-		return
-	}
-
-	// Create CSR template
-	template := x509.CertificateRequest{
-		Subject: pkix.Name{
-			CommonName:   fmt.Sprintf("builder-%s", uuid.New().String()),
-			Organization: []string{"Docker Builder Client"},
-		},
-	}
-
-	// Create the CSR
-	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &template, privateKey)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create CSR"})
-		return
-	}
-
-	// Encode CSR to PEM
-	csrPEM := pem.EncodeToMemory(&pem.Block{
-		Type:  "CERTIFICATE REQUEST",
-		Bytes: csrDER,
-	})
-
-	// Encode private key to PEM
-	privateKeyPEM := pem.EncodeToMemory(&pem.Block{
-		Type:  "RSA PRIVATE KEY",
-		Bytes: x509.MarshalPKCS1PrivateKey(privateKey),
-	})
-
-	c.JSON(http.StatusOK, gin.H{
-		"csr":         string(csrPEM),
-		"private_key": string(privateKeyPEM),
-	})
-}
-
-// ginLogger creates a Gin logger middleware using zap
-func ginLogger(logger *zap.Logger) gin.HandlerFunc {
+// ginLogger creates a Gin logger middleware using slog
+func ginLogger(logger *slog.Logger) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := time.Now()
 		path := c.Request.URL.Path
@@ -268,14 +220,14 @@ func ginLogger(logger *zap.Logger) gin.HandlerFunc {
 		latency := time.Since(start)
 
 		logger.Info("HTTP Request",
-			zap.Int("status", c.Writer.Status()),
-			zap.String("method", c.Request.Method),
-			zap.String("path", path),
-			zap.String("query", query),
-			zap.String("ip", c.ClientIP()),
-			zap.Duration("latency", latency),
-			zap.String("user-agent", c.Request.UserAgent()),
-			zap.Int("body-size", c.Writer.Size()),
+			"status", c.Writer.Status(),
+			"method", c.Request.Method,
+			"path", path,
+			"query", query,
+			"ip", c.ClientIP(),
+			"latency", latency,
+			"user-agent", c.Request.UserAgent(),
+			"body-size", c.Writer.Size(),
 		)
 	}
 }
@@ -284,25 +236,28 @@ func ginLogger(logger *zap.Logger) gin.HandlerFunc {
 func getDefaultPolicies() []auth.TrustPolicy {
 	return []auth.TrustPolicy{
 		{
-			Name:   "GitHub Actions - Main Branch",
-			Issuer: "https://token.actions.githubusercontent.com",
-			RequiredClaims: map[string]interface{}{
+			Name:     "GitHub Actions - Main Branch",
+			Issuer:   "https://token.actions.githubusercontent.com",
+			Audience: []string{"https://github.com/wolfeidau"},
+			RequiredClaims: map[string]any{
 				"ref": "refs/heads/main",
 			},
 			Permissions: []string{"build", "push"},
 		},
 		{
-			Name:   "Buildkite Pipelines",
-			Issuer: "https://oidc.buildkite.com/example-org",
-			RequiredClaims: map[string]interface{}{
+			Name:     "Buildkite Pipelines",
+			Issuer:   "https://oidc.buildkite.com/example-org",
+			Audience: []string{"https://buildkite.com/example-org"},
+			RequiredClaims: map[string]any{
 				"organization_slug": "example-org",
 			},
 			Permissions: []string{"build", "push"},
 		},
 		{
-			Name:   "GitLab CI",
-			Issuer: "https://gitlab.com",
-			RequiredClaims: map[string]interface{}{
+			Name:     "GitLab CI",
+			Issuer:   "https://gitlab.com",
+			Audience: []string{"https://gitlab.com"},
+			RequiredClaims: map[string]any{
 				"project_path": "example-group/*",
 			},
 			Permissions: []string{"build", "push"},
