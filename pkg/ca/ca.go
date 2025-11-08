@@ -354,7 +354,10 @@ func (s *kmsSigner) Public() crypto.PublicKey {
 }
 
 func (s *kmsSigner) Sign(rand io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
-	ctx := context.Background()
+	// Note: crypto.Signer interface doesn't support context, so we use background context
+	// with a reasonable timeout for KMS operations
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 
 	signResp, err := s.kmsClient.Sign(ctx, &kms.SignInput{
 		KeyId:            aws.String(s.keyID),
