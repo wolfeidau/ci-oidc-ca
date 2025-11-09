@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"log/slog"
@@ -11,7 +12,6 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
-	"github.com/gin-gonic/gin"
 	"github.com/wolfeidau/ci-oidc-ca/pkg/auth"
 	"github.com/wolfeidau/ci-oidc-ca/pkg/ca"
 	"github.com/wolfeidau/ci-oidc-ca/pkg/signer"
@@ -29,7 +29,7 @@ type Server struct {
 
 // CertificateRequest represents a request for a new certificate
 type CertificateRequest struct {
-	CSR string `json:"csr" binding:"required"`
+	CSR string `json:"csr"`
 }
 
 // CertificateResponse contains the issued certificate and CA cert
@@ -100,20 +100,21 @@ func main() {
 	}
 
 	// Setup routes
-	r := gin.New()
-	r.Use(gin.Recovery())
-	r.Use(ginLogger(logger))
+	mux := http.NewServeMux()
 
 	// Public endpoints
-	r.GET("/health", server.handleHealth)
-	r.GET("/ca-cert", server.handleGetCACert)
+	mux.HandleFunc("GET /health", server.handleHealth)
+	mux.HandleFunc("GET /ca-cert", server.handleGetCACert)
 
 	// Protected endpoints
-	protected := r.Group("/v1")
-	protected.Use(oidcValidator.Middleware())
-	{
-		protected.POST("/certificates", server.handleIssueCertificate)
-	}
+	mux.HandleFunc("POST /v1/certificates", server.handleIssueCertificate)
+
+	// Wrap handlers with middleware
+	handler := recoveryMiddleware(logger)(
+		loggingMiddleware(logger)(
+			oidcValidator.Middleware(mux),
+		),
+	)
 
 	// Start server
 	port := os.Getenv("PORT")
@@ -121,8 +122,14 @@ func main() {
 		port = "8080"
 	}
 
+	httpServer := &http.Server{
+		Addr:              ":" + port,
+		Handler:           handler,
+		ReadHeaderTimeout: 30 * time.Second,
+	}
+
 	logger.Info("Starting server", "port", port)
-	if err := r.Run(":" + port); err != nil {
+	if err := httpServer.ListenAndServe(); err != nil {
 		logger.Error("Failed to start server", "error", err)
 		os.Exit(1)
 	}
@@ -216,8 +223,8 @@ func initializeSigner(ctx context.Context, logger *slog.Logger) (signer.Signer, 
 }
 
 // handleHealth handles health check requests
-func (s *Server) handleHealth(c *gin.Context) {
-	c.JSON(http.StatusOK, HealthResponse{
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, HealthResponse{
 		Status:  "healthy",
 		Time:    time.Now(),
 		Version: "1.0.0",
@@ -225,22 +232,32 @@ func (s *Server) handleHealth(c *gin.Context) {
 }
 
 // handleGetCACert returns the CA certificate
-func (s *Server) handleGetCACert(c *gin.Context) {
-	c.Data(http.StatusOK, "application/x-pem-file", s.ca.GetCACertificate())
+func (s *Server) handleGetCACert(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/x-pem-file")
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write(s.ca.GetCACertificate()); err != nil {
+		s.logger.Error("Failed to write CA certificate", "error", err)
+	}
 }
 
 // handleIssueCertificate issues a new client certificate
-func (s *Server) handleIssueCertificate(c *gin.Context) {
+func (s *Server) handleIssueCertificate(w http.ResponseWriter, r *http.Request) {
 	var req CertificateRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	// Validate required fields
+	if req.CSR == "" {
+		writeError(w, http.StatusBadRequest, "csr field is required")
 		return
 	}
 
 	// Get validated OIDC claims
-	claims, ok := auth.GetClaims(c)
+	claims, ok := auth.GetClaims(r.Context())
 	if !ok {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get OIDC claims"})
+		writeError(w, http.StatusInternalServerError, "failed to get OIDC claims")
 		return
 	}
 
@@ -254,17 +271,17 @@ func (s *Server) handleIssueCertificate(c *gin.Context) {
 	}
 
 	// Issue certificate
-	certPEM, err := s.ca.IssueClientCertificate(c.Request.Context(), []byte(req.CSR), caClaims)
+	certPEM, err := s.ca.IssueClientCertificate(r.Context(), []byte(req.CSR), caClaims)
 	if err != nil {
 		s.logger.Error("Failed to issue certificate", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to issue certificate"})
+		writeError(w, http.StatusInternalServerError, "failed to issue certificate")
 		return
 	}
 
 	// Calculate expiration time
 	expiresAt := time.Now().Add(15 * time.Minute)
 
-	c.JSON(http.StatusOK, CertificateResponse{
+	writeJSON(w, http.StatusOK, CertificateResponse{
 		Certificate: string(certPEM),
 		CACert:      string(s.ca.GetCACertificate()),
 		ExpiresAt:   expiresAt,
@@ -276,27 +293,86 @@ func (s *Server) handleIssueCertificate(c *gin.Context) {
 	)
 }
 
-// ginLogger creates a Gin logger middleware using slog
-func ginLogger(logger *slog.Logger) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		start := time.Now()
-		path := c.Request.URL.Path
-		query := c.Request.URL.RawQuery
+// responseWriter wraps http.ResponseWriter to capture status code and size
+type responseWriter struct {
+	http.ResponseWriter
+	status int
+	size   int
+}
 
-		c.Next()
+func (w *responseWriter) WriteHeader(status int) {
+	w.status = status
+	w.ResponseWriter.WriteHeader(status)
+}
 
-		latency := time.Since(start)
+func (w *responseWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	n, err := w.ResponseWriter.Write(b)
+	w.size += n
+	return n, err
+}
 
-		logger.Info("HTTP Request",
-			"status", c.Writer.Status(),
-			"method", c.Request.Method,
-			"path", path,
-			"query", query,
-			"ip", c.ClientIP(),
-			"latency", latency,
-			"user-agent", c.Request.UserAgent(),
-			"body-size", c.Writer.Size(),
-		)
+// writeJSON writes a JSON response
+func writeJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(data); err != nil {
+		// Log error but can't change response at this point
+		slog.Error("Failed to encode JSON response", "error", err)
+	}
+}
+
+// writeError writes a JSON error response
+func writeError(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, map[string]string{"error": message})
+}
+
+// loggingMiddleware logs HTTP requests using slog
+func loggingMiddleware(logger *slog.Logger) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			start := time.Now()
+
+			// Wrap response writer to capture status and size
+			rw := &responseWriter{ResponseWriter: w}
+
+			// Process request
+			next.ServeHTTP(rw, r)
+
+			latency := time.Since(start)
+
+			logger.Info("HTTP Request",
+				"status", rw.status,
+				"method", r.Method,
+				"path", r.URL.Path,
+				"query", r.URL.RawQuery,
+				"ip", r.RemoteAddr,
+				"latency", latency,
+				"user-agent", r.UserAgent(),
+				"body-size", rw.size,
+			)
+		})
+	}
+}
+
+// recoveryMiddleware recovers from panics and logs them
+func recoveryMiddleware(logger *slog.Logger) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer func() {
+				if err := recover(); err != nil {
+					logger.Error("Panic recovered",
+						"error", err,
+						"path", r.URL.Path,
+						"method", r.Method,
+					)
+					writeError(w, http.StatusInternalServerError, "internal server error")
+				}
+			}()
+			next.ServeHTTP(w, r)
+		})
 	}
 }
 

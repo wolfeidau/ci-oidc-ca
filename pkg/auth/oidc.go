@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/coreos/go-oidc/v3/oidc"
-	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -272,48 +271,59 @@ func (v *OIDCValidator) claimMatches(actual, expected any) bool {
 	}
 }
 
-// Middleware creates a Gin middleware for OIDC validation
-func (v *OIDCValidator) Middleware() gin.HandlerFunc {
-	return func(c *gin.Context) {
+type contextKey string
+
+const claimsContextKey contextKey = "oidc_claims"
+
+// Middleware creates an http.Handler middleware for OIDC validation
+// It only validates requests to paths starting with /v1
+func (v *OIDCValidator) Middleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Only apply OIDC validation to protected paths (/v1/*)
+		if !strings.HasPrefix(r.URL.Path, "/v1/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+
 		// Extract token from Authorization header
-		authHeader := c.GetHeader("Authorization")
+		authHeader := r.Header.Get("Authorization")
 		if authHeader == "" {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "missing authorization header"})
-			c.Abort()
+			writeJSONError(w, http.StatusUnauthorized, "missing authorization header")
 			return
 		}
 
 		// Remove "Bearer " prefix
 		token := strings.TrimPrefix(authHeader, "Bearer ")
 		if token == authHeader {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid authorization header format"})
-			c.Abort()
+			writeJSONError(w, http.StatusUnauthorized, "invalid authorization header format")
 			return
 		}
 
 		// Validate token
-		claims, err := v.ValidateToken(c.Request.Context(), token)
+		claims, err := v.ValidateToken(r.Context(), token)
 		if err != nil {
 			v.logger.Error("Token validation failed", "error", err)
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid token"})
-			c.Abort()
+			writeJSONError(w, http.StatusUnauthorized, "invalid token")
 			return
 		}
 
 		// Store claims in context for later use
-		c.Set("oidc_claims", claims)
-		c.Next()
-	}
+		ctx := context.WithValue(r.Context(), claimsContextKey, claims)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
 }
 
-// GetClaims retrieves validated OIDC claims from Gin context
-func GetClaims(c *gin.Context) (*ValidatedClaims, bool) {
-	claims, exists := c.Get("oidc_claims")
-	if !exists {
-		return nil, false
-	}
-	validatedClaims, ok := claims.(*ValidatedClaims)
-	return validatedClaims, ok
+// GetClaims retrieves validated OIDC claims from context
+func GetClaims(ctx context.Context) (*ValidatedClaims, bool) {
+	claims, ok := ctx.Value(claimsContextKey).(*ValidatedClaims)
+	return claims, ok
+}
+
+// writeJSONError writes a JSON error response
+func writeJSONError(w http.ResponseWriter, status int, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": message})
 }
 
 // LoadPoliciesFromFile loads trust policies from a JSON file
