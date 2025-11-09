@@ -33,14 +33,15 @@ type TrustPolicy struct {
 
 // ValidatedClaims contains the validated OIDC claims
 type ValidatedClaims struct {
-	Issuer     string         `json:"iss"`
-	Subject    string         `json:"sub"`
-	Audience   []string       `json:"aud"`
-	Repository string         `json:"repository,omitempty"`
-	Pipeline   string         `json:"pipeline_slug,omitempty"`
-	Ref        string         `json:"ref,omitempty"`
-	JobID      string         `json:"job_workflow_ref,omitempty"`
-	Raw        map[string]any `json:"-"`
+	Issuer          string         `json:"iss"`
+	Subject         string         `json:"sub"`
+	Audience        []string       `json:"aud"`
+	Repository      string         `json:"repository,omitempty"`
+	RepositoryOwner string         `json:"repository_owner,omitempty"`
+	Pipeline        string         `json:"pipeline_slug,omitempty"`
+	Ref             string         `json:"ref,omitempty"`
+	JobID           string         `json:"job_workflow_ref,omitempty"`
+	Raw             map[string]any `json:"-"`
 }
 
 // NewOIDCValidator creates a new OIDC validator
@@ -155,6 +156,25 @@ func (v *OIDCValidator) ValidateToken(ctx context.Context, token string) (*Valid
 	if repo, ok := rawClaims["repository"].(string); ok {
 		validatedClaims.Repository = repo
 	}
+
+	// Extract repository owner from provider-specific claims
+	// GitHub Actions: repository_owner
+	// Buildkite: organization_slug
+	// GitLab: namespace_path
+	// Fallback: parse from repository field (owner/repo)
+	if owner, ok := rawClaims["repository_owner"].(string); ok {
+		validatedClaims.RepositoryOwner = owner
+	} else if orgSlug, ok := rawClaims["organization_slug"].(string); ok {
+		validatedClaims.RepositoryOwner = orgSlug
+	} else if namespace, ok := rawClaims["namespace_path"].(string); ok {
+		validatedClaims.RepositoryOwner = namespace
+	} else if validatedClaims.Repository != "" {
+		// Parse owner from repository field (e.g., "owner/repo" -> "owner")
+		if parts := strings.Split(validatedClaims.Repository, "/"); len(parts) >= 1 {
+			validatedClaims.RepositoryOwner = parts[0]
+		}
+	}
+
 	if pipeline, ok := rawClaims["pipeline_slug"].(string); ok {
 		validatedClaims.Pipeline = pipeline
 	}
@@ -173,6 +193,7 @@ func (v *OIDCValidator) ValidateToken(ctx context.Context, token string) (*Valid
 	v.logger.Info("Token validated successfully",
 		"issuer", validatedClaims.Issuer,
 		"subject", validatedClaims.Subject,
+		"repositoryOwner", validatedClaims.RepositoryOwner,
 		"repository", validatedClaims.Repository,
 	)
 

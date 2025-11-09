@@ -17,10 +17,11 @@ import (
 
 // Custom OIDs for OIDC claims in certificates
 var (
-	oidIssuer     = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 60000, 1}
-	oidSubject    = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 60000, 2}
-	oidRepository = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 60000, 3}
-	oidPipeline   = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 60000, 4}
+	oidIssuer          = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 60000, 1}
+	oidSubject         = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 60000, 2}
+	oidRepository      = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 60000, 3}
+	oidPipeline        = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 60000, 4}
+	oidRepositoryOwner = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 60000, 5}
 )
 
 // CertificateAuthority manages certificate issuance using a pluggable signer
@@ -39,10 +40,11 @@ type Config struct {
 
 // OIDCClaims to embed in certificates
 type OIDCClaims struct {
-	Issuer     string
-	Subject    string
-	Repository string
-	Pipeline   string
+	Issuer          string
+	Subject         string
+	Repository      string
+	RepositoryOwner string
+	Pipeline        string
 }
 
 // New creates a new Certificate Authority instance
@@ -136,6 +138,8 @@ func (ca *CertificateAuthority) IssueClientCertificate(ctx context.Context, csr 
 		"serialNumber", template.SerialNumber.String(),
 		"oidcIssuer", claims.Issuer,
 		"oidcSubject", claims.Subject,
+		"repositoryOwner", claims.RepositoryOwner,
+		"repository", claims.Repository,
 	)
 
 	return certPEM, nil
@@ -177,6 +181,14 @@ func (ca *CertificateAuthority) addOIDCExtensions(cert *x509.Certificate, claims
 		extensions = append(extensions, ext)
 	}
 
+	if claims.RepositoryOwner != "" {
+		ext, err := createExtension(oidRepositoryOwner, claims.RepositoryOwner)
+		if err != nil {
+			return err
+		}
+		extensions = append(extensions, ext)
+	}
+
 	cert.ExtraExtensions = extensions
 	return nil
 }
@@ -203,6 +215,12 @@ func generateSubjectFromClaims(claims OIDCClaims) pkix.Name {
 	// Format: subject@issuer (e.g., "repo:owner/repo:ref:refs/heads/main@https://token.actions.githubusercontent.com")
 	cn := fmt.Sprintf("%s@%s", claims.Subject, claims.Issuer)
 
+	// Use repository owner as the organization for multi-tenant support
+	org := []string{"CI/CD OIDC Certificate"}
+	if claims.RepositoryOwner != "" {
+		org = []string{claims.RepositoryOwner}
+	}
+
 	// Build organizational units from available claims
 	var ou []string
 	if claims.Repository != "" {
@@ -214,7 +232,7 @@ func generateSubjectFromClaims(claims OIDCClaims) pkix.Name {
 
 	subject := pkix.Name{
 		CommonName:         cn,
-		Organization:       []string{"CI/CD OIDC Certificate"},
+		Organization:       org,
 		OrganizationalUnit: ou,
 	}
 

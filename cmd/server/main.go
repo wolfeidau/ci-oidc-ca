@@ -246,10 +246,11 @@ func (s *Server) handleIssueCertificate(c *gin.Context) {
 
 	// Convert claims to CA format
 	caClaims := ca.OIDCClaims{
-		Issuer:     claims.Issuer,
-		Subject:    claims.Subject,
-		Repository: claims.Repository,
-		Pipeline:   claims.Pipeline,
+		Issuer:          claims.Issuer,
+		Subject:         claims.Subject,
+		Repository:      claims.Repository,
+		RepositoryOwner: claims.RepositoryOwner,
+		Pipeline:        claims.Pipeline,
 	}
 
 	// Issue certificate

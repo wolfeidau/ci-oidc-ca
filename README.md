@@ -204,8 +204,11 @@ steps:
 The service embeds OIDC claims as X.509 extensions using these OIDs:
 - `1.3.6.1.4.1.60000.1` - OIDC Issuer
 - `1.3.6.1.4.1.60000.2` - OIDC Subject
-- `1.3.6.1.4.1.60000.3` - Repository
+- `1.3.6.1.4.1.60000.3` - Repository (full path, e.g., "owner/repo")
 - `1.3.6.1.4.1.60000.4` - Pipeline
+- `1.3.6.1.4.1.60000.5` - Repository Owner (organization/owner)
+
+The repository owner is also embedded in the certificate's Organization field for multi-tenant support.
 
 ## Security Considerations
 
