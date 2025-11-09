@@ -25,3 +25,4 @@ When creating any documentation (README files, code comments, design docs), writ
 - Focus on operational excellence, security, and scalability considerations
 - Always include implementation details and edge cases
 - Use the passive voice sparingly; prefer active, direct statements
+- **Bullet point formatting**: Do NOT use bold for bullet point labels. Use "Label: Description" instead of "**Label**: Description"
