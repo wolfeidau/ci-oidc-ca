@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/pem"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -9,10 +11,14 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
-	"github.com/aws/aws-sdk-go-v2/service/kms/types"
 	"github.com/gin-gonic/gin"
 	"github.com/wolfeidau/ci-oidc-ca/pkg/auth"
 	"github.com/wolfeidau/ci-oidc-ca/pkg/ca"
+	"github.com/wolfeidau/ci-oidc-ca/pkg/signer"
+)
+
+var (
+	certLifetime = 15 * time.Minute
 )
 
 type Server struct {
@@ -46,58 +52,21 @@ func main() {
 		Level: slog.LevelInfo,
 	}))
 
-	// Load configuration
-	kmsKeyID := os.Getenv("KMS_KEY_ID")
-	if kmsKeyID == "" {
-		logger.Error("KMS_KEY_ID environment variable is required")
+	ctx := context.Background()
+
+	// Initialize the signer based on environment configuration
+	signerImpl, err := initializeSigner(ctx, logger)
+	if err != nil {
+		logger.Error("Failed to initialize signer", "error", err)
 		os.Exit(1)
 	}
 
+	// Load trust policies
 	policiesFile := os.Getenv("TRUST_POLICIES_FILE")
 	if policiesFile == "" {
 		policiesFile = "/etc/builder-ca/policies.json"
 	}
 
-	// Initialize AWS KMS client
-	ctx := context.Background()
-	awsCfg, err := config.LoadDefaultConfig(ctx)
-	if err != nil {
-		logger.Error("Failed to load AWS config", "error", err)
-		os.Exit(1)
-	}
-	kmsClient := kms.NewFromConfig(awsCfg)
-
-	// Load or create CA certificate
-	var caCertPEM []byte
-	caCertFile := os.Getenv("CA_CERT_FILE")
-	if caCertFile != "" {
-		caCertPEM, err = os.ReadFile(caCertFile)
-		if err != nil {
-			logger.Warn("Failed to load CA certificate, will create self-signed", "error", err)
-		}
-	}
-
-	// Initialize Certificate Authority
-	certAuthority, err := ca.New(ctx, kmsClient, ca.Config{
-		KMSKeyID:     kmsKeyID,
-		CACertPEM:    caCertPEM,
-		CAKeySpec:    types.KeySpecRsa2048, // You can make this configurable
-		CertLifetime: 15 * time.Minute,
-		Logger:       logger,
-	})
-	if err != nil {
-		logger.Error("Failed to initialize CA", "error", err)
-		os.Exit(1)
-	}
-
-	// Save CA certificate if newly created
-	if caCertFile != "" && len(caCertPEM) == 0 {
-		if err := os.WriteFile(caCertFile, certAuthority.GetCACertificate(), 0600); err != nil {
-			logger.Error("Failed to save CA certificate", "error", err)
-		}
-	}
-
-	// Load trust policies
 	policies, err := auth.LoadPoliciesFromFile(policiesFile)
 	if err != nil {
 		// Use default policies if file doesn't exist
@@ -109,6 +78,17 @@ func main() {
 	oidcValidator, err := auth.NewOIDCValidator(ctx, policies, logger)
 	if err != nil {
 		logger.Error("Failed to initialize OIDC validator", "error", err)
+		os.Exit(1)
+	}
+
+	// Initialize Certificate Authority
+	certAuthority, err := ca.New(ctx, ca.Config{
+		Signer:       signerImpl,
+		CertLifetime: certLifetime,
+		Logger:       logger,
+	})
+	if err != nil {
+		logger.Error("Failed to initialize CA", "error", err)
 		os.Exit(1)
 	}
 
@@ -145,6 +125,93 @@ func main() {
 	if err := r.Run(":" + port); err != nil {
 		logger.Error("Failed to start server", "error", err)
 		os.Exit(1)
+	}
+}
+
+// initializeSigner creates the appropriate signer based on environment configuration
+// It supports both KMS-based signing (production) and local file-based signing (development/testing)
+func initializeSigner(ctx context.Context, logger *slog.Logger) (signer.Signer, error) {
+	signerType := os.Getenv("SIGNER_TYPE")
+	if signerType == "" {
+		signerType = "kms" // Default to KMS for production use
+	}
+
+	logger.Info("Initializing signer", "type", signerType)
+
+	switch signerType {
+	case "local":
+		// Local file-based signer for development and testing
+		// Uses ECDSA P-256 to match production KMS configuration
+		keyPath := os.Getenv("LOCAL_KEY_PATH")
+		if keyPath == "" {
+			keyPath = "./certs/ca-key.pem"
+		}
+
+		certPath := os.Getenv("LOCAL_CERT_PATH")
+		if certPath == "" {
+			certPath = "./certs/ca-cert.pem"
+		}
+
+		localSigner, err := signer.NewLocalSigner(ctx, signer.LocalSignerConfig{
+			KeyPath:      keyPath,
+			CACertPath:   certPath,
+			GenerateKeys: true, // Automatically generate keys if they don't exist
+			Logger:       logger,
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		return localSigner, nil
+
+	case "kms":
+		// KMS-based signer for production
+		kmsKeyID := os.Getenv("KMS_KEY_ID")
+		if kmsKeyID == "" {
+			return nil, fmt.Errorf("KMS_KEY_ID environment variable is required when SIGNER_TYPE=kms")
+		}
+
+		// Initialize AWS KMS client
+		awsCfg, err := config.LoadDefaultConfig(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("failed to load AWS config: %w", err)
+		}
+		kmsClient := kms.NewFromConfig(awsCfg)
+
+		// Load existing CA certificate if provided
+		var caCertPEM []byte
+		caCertFile := os.Getenv("CA_CERT_FILE")
+		if caCertFile != "" {
+			caCertPEM, err = os.ReadFile(caCertFile)
+			if err != nil {
+				logger.Warn("Failed to load CA certificate, will create self-signed", "error", err)
+			}
+		}
+
+		kmsSigner, err := signer.NewKMSSigner(ctx, kmsClient, signer.KMSSignerConfig{
+			KeyID:     kmsKeyID,
+			CACertPEM: caCertPEM,
+			Logger:    logger,
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		// Save CA certificate if newly created and a path was specified
+		if caCertFile != "" && len(caCertPEM) == 0 {
+			caCert := kmsSigner.GetCACertificate()
+			if err := os.WriteFile(caCertFile, pem.EncodeToMemory(&pem.Block{
+				Type:  "CERTIFICATE",
+				Bytes: caCert.Raw,
+			}), 0600); err != nil {
+				logger.Error("Failed to save CA certificate", "error", err)
+			}
+		}
+
+		return kmsSigner, nil
+
+	default:
+		return nil, fmt.Errorf("unsupported SIGNER_TYPE: %s (must be 'local' or 'kms')", signerType)
 	}
 }
 

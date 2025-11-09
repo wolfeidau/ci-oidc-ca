@@ -2,21 +2,17 @@ package ca
 
 import (
 	"context"
-	"crypto"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/pem"
 	"fmt"
-	"io"
 	"log/slog"
 	"math/big"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/kms"
-	"github.com/aws/aws-sdk-go-v2/service/kms/types"
+	"github.com/wolfeidau/ci-oidc-ca/pkg/signer"
 )
 
 // Custom OIDs for OIDC claims in certificates
@@ -27,22 +23,16 @@ var (
 	oidPipeline   = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 60000, 4}
 )
 
-// CertificateAuthority manages certificate issuance using AWS KMS
+// CertificateAuthority manages certificate issuance using a pluggable signer
 type CertificateAuthority struct {
-	kmsClient    *kms.Client
-	kmsKeyID     string
-	kmsKeySpec   types.KeySpec
-	caCert       *x509.Certificate
-	publicKey    crypto.PublicKey
+	signer       signer.Signer
 	logger       *slog.Logger
 	certLifetime time.Duration
 }
 
 // Config for initializing the CA
 type Config struct {
-	KMSKeyID     string
-	CACertPEM    []byte // Existing CA cert if available
-	CAKeySpec    types.KeySpec
+	Signer       signer.Signer
 	CertLifetime time.Duration
 	Logger       *slog.Logger
 }
@@ -56,11 +46,13 @@ type OIDCClaims struct {
 }
 
 // New creates a new Certificate Authority instance
-func New(ctx context.Context, kmsClient *kms.Client, config Config) (*CertificateAuthority, error) {
+func New(ctx context.Context, config Config) (*CertificateAuthority, error) {
+	if config.Signer == nil {
+		return nil, fmt.Errorf("signer is required")
+	}
+
 	ca := &CertificateAuthority{
-		kmsClient:    kmsClient,
-		kmsKeyID:     config.KMSKeyID,
-		kmsKeySpec:   config.CAKeySpec,
+		signer:       config.Signer,
 		logger:       config.Logger,
 		certLifetime: config.CertLifetime,
 	}
@@ -69,106 +61,13 @@ func New(ctx context.Context, kmsClient *kms.Client, config Config) (*Certificat
 		ca.certLifetime = 15 * time.Minute // Default to 15 minutes
 	}
 
-	// Get the public key from KMS
-	pubKeyResp, err := kmsClient.GetPublicKey(ctx, &kms.GetPublicKeyInput{
-		KeyId: aws.String(config.KMSKeyID),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to get public key from KMS: %w", err)
-	}
-
-	// Parse the public key
-	pubKeyBlock, _ := pem.Decode(pubKeyResp.PublicKey)
-	if pubKeyBlock == nil {
-		return nil, fmt.Errorf("failed to decode public key PEM")
-	}
-
-	publicKey, err := x509.ParsePKIXPublicKey(pubKeyBlock.Bytes)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse public key: %w", err)
-	}
-	ca.publicKey = publicKey
-	ca.kmsKeySpec = pubKeyResp.KeySpec
-
-	// Load or create CA certificate
-	if len(config.CACertPEM) > 0 {
-		// Use existing CA certificate
-		block, _ := pem.Decode(config.CACertPEM)
-		if block == nil {
-			return nil, fmt.Errorf("failed to decode CA certificate PEM")
-		}
-		ca.caCert, err = x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse CA certificate: %w", err)
-		}
-	} else {
-		// Create self-signed CA certificate
-		err = ca.createSelfSignedCA(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create self-signed CA: %w", err)
-		}
-	}
-
+	caCert := ca.signer.GetCACertificate()
 	ca.logger.Info("Certificate Authority initialized",
-		"keyId", ca.kmsKeyID,
-		"subject", ca.caCert.Subject.String(),
+		"subject", caCert.Subject.String(),
+		"certLifetime", ca.certLifetime,
 	)
 
 	return ca, nil
-}
-
-// createSelfSignedCA creates a self-signed CA certificate
-func (ca *CertificateAuthority) createSelfSignedCA(ctx context.Context) error {
-	template := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject: pkix.Name{
-			Organization:  []string{"Docker Builder CA"},
-			Country:       []string{"US"},
-			Province:      []string{""},
-			Locality:      []string{""},
-			StreetAddress: []string{""},
-			PostalCode:    []string{""},
-		},
-		NotBefore:             time.Now(),
-		NotAfter:              time.Now().AddDate(10, 0, 0), // 10 years
-		IsCA:                  true,
-		BasicConstraintsValid: true,
-		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
-	}
-
-	// For self-signed, template and parent are the same
-	certDER, err := ca.signCertificate(ctx, template, template, ca.publicKey)
-	if err != nil {
-		return fmt.Errorf("failed to sign CA certificate: %w", err)
-	}
-
-	cert, err := x509.ParseCertificate(certDER)
-	if err != nil {
-		return fmt.Errorf("failed to parse signed certificate: %w", err)
-	}
-
-	ca.caCert = cert
-	return nil
-}
-
-// signCertificate signs a certificate using KMS
-func (ca *CertificateAuthority) signCertificate(ctx context.Context, template, parent *x509.Certificate, pubKey crypto.PublicKey) ([]byte, error) {
-	// We'll use the kmsSigner to handle the signing
-	signer := &kmsSigner{
-		kmsClient: ca.kmsClient,
-		keyID:     ca.kmsKeyID,
-		keySpec:   ca.kmsKeySpec,
-		publicKey: ca.publicKey,
-	}
-
-	// Create the certificate using the KMS signer
-	certDER, err := x509.CreateCertificate(rand.Reader, template, parent, pubKey, signer)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create certificate: %w", err)
-	}
-
-	return certDER, nil
 }
 
 // IssueClientCertificate issues a short-lived client certificate for mTLS
@@ -217,21 +116,13 @@ func (ca *CertificateAuthority) IssueClientCertificate(ctx context.Context, csr 
 		return nil, fmt.Errorf("failed to add OIDC extensions: %w", err)
 	}
 
+	// Get the CA certificate
+	caCert := ca.signer.GetCACertificate()
+
 	// Sign the certificate
-	certDER, err := x509.CreateCertificate(
-		rand.Reader,
-		template,
-		ca.caCert,
-		certReq.PublicKey,
-		&kmsSigner{
-			kmsClient: ca.kmsClient,
-			keyID:     ca.kmsKeyID,
-			keySpec:   ca.kmsKeySpec,
-			publicKey: ca.publicKey,
-		},
-	)
+	certDER, err := ca.signer.SignCertificate(ctx, template, caCert, certReq.PublicKey)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create certificate: %w", err)
+		return nil, fmt.Errorf("failed to sign certificate: %w", err)
 	}
 
 	// Create PEM encoded certificate
@@ -292,9 +183,10 @@ func (ca *CertificateAuthority) addOIDCExtensions(cert *x509.Certificate, claims
 
 // GetCACertificate returns the CA certificate in PEM format
 func (ca *CertificateAuthority) GetCACertificate() []byte {
+	caCert := ca.signer.GetCACertificate()
 	return pem.EncodeToMemory(&pem.Block{
 		Type:  "CERTIFICATE",
-		Bytes: ca.caCert.Raw,
+		Bytes: caCert.Raw,
 	})
 }
 
@@ -339,48 +231,4 @@ func createExtension(oid asn1.ObjectIdentifier, value string) (pkix.Extension, e
 		Critical: false,
 		Value:    extValue,
 	}, nil
-}
-
-// kmsSigner implements crypto.Signer for KMS signing
-type kmsSigner struct {
-	kmsClient *kms.Client
-	keyID     string
-	keySpec   types.KeySpec
-	publicKey crypto.PublicKey
-}
-
-func (s *kmsSigner) Public() crypto.PublicKey {
-	return s.publicKey
-}
-
-func (s *kmsSigner) Sign(rand io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
-	// Note: crypto.Signer interface doesn't support context, so we use background context
-	// with a reasonable timeout for KMS operations
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	signResp, err := s.kmsClient.Sign(ctx, &kms.SignInput{
-		KeyId:            aws.String(s.keyID),
-		Message:          digest,
-		MessageType:      types.MessageTypeDigest,
-		SigningAlgorithm: s.getSigningAlgorithm(),
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	return signResp.Signature, nil
-}
-
-func (s *kmsSigner) getSigningAlgorithm() types.SigningAlgorithmSpec {
-	switch s.keySpec {
-	case types.KeySpecRsa2048, types.KeySpecRsa3072, types.KeySpecRsa4096:
-		return types.SigningAlgorithmSpecRsassaPkcs1V15Sha256
-	case types.KeySpecEccNistP256:
-		return types.SigningAlgorithmSpecEcdsaSha256
-	case types.KeySpecEccNistP384:
-		return types.SigningAlgorithmSpecEcdsaSha384
-	default:
-		return types.SigningAlgorithmSpecRsassaPkcs1V15Sha256
-	}
 }
