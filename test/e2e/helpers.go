@@ -1,6 +1,6 @@
 //go:build e2e
 
-package e2e_test
+package e2e
 
 import (
 	"bytes"
@@ -32,12 +32,17 @@ func startTestServer(t *testing.T, ctx context.Context, binaryPath string) (stri
 	tmpDir := t.TempDir()
 	port := findFreePort(t)
 
+	// Get absolute path to trust policies file
+	// The test runs from test/e2e, so go up two directories to reach project root
+	trustPoliciesPath, err := filepath.Abs("../../.buildkite/ci-trust-policies.json")
+	require.NoError(t, err, "failed to get absolute path to trust policies")
+
 	cmd := exec.CommandContext(ctx, binaryPath,
 		"--port", port,
 		"--signer-type", "local",
 		"--local-key-path", filepath.Join(tmpDir, "ca-key.pem"),
 		"--local-cert-path", filepath.Join(tmpDir, "ca-cert.pem"),
-		"--trust-policies-file", ".buildkite/ci-trust-policies.json",
+		"--trust-policies-file", trustPoliciesPath,
 		"--cert-lifetime", "15m",
 	)
 
@@ -187,6 +192,34 @@ func issueCertificate(t *testing.T, serverURL, csrPEM, oidcToken string) ([]byte
 	require.NotEmpty(t, certResp.ExpiresAt, "expires_at is empty")
 
 	return []byte(certResp.Certificate), []byte(certResp.CACert)
+}
+
+// validateCACertificate validates a CA certificate (self-signed, long-lived)
+func validateCACertificate(t *testing.T, certPEM []byte) *x509.Certificate {
+	// Parse certificate
+	certBlock, _ := pem.Decode(certPEM)
+	require.NotNil(t, certBlock, "failed to decode certificate PEM")
+	cert, err := x509.ParseCertificate(certBlock.Bytes)
+	require.NoError(t, err, "failed to parse certificate")
+
+	// Verify it's a CA certificate
+	require.True(t, cert.IsCA, "certificate should be a CA certificate")
+
+	// Verify it's self-signed (issuer == subject)
+	require.Equal(t, cert.Issuer.String(), cert.Subject.String(), "CA certificate should be self-signed")
+
+	// Verify signature against itself
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	_, err = cert.Verify(x509.VerifyOptions{Roots: pool})
+	require.NoError(t, err, "CA certificate signature verification failed")
+
+	// Verify validity period
+	now := time.Now()
+	require.True(t, now.After(cert.NotBefore), "certificate not yet valid")
+	require.True(t, now.Before(cert.NotAfter), "certificate expired")
+
+	return cert
 }
 
 // validateCertificate validates the issued certificate against the CA certificate

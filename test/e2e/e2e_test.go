@@ -1,6 +1,6 @@
 //go:build e2e
 
-package e2e_test
+package e2e
 
 import (
 	"bytes"
@@ -58,8 +58,8 @@ func TestE2E_HealthEndpoint(t *testing.T) {
 	health := checkHealth(t, serverURL)
 
 	// Validate health response
-	require.Equal(t, "ok", health["status"], "health status should be ok")
-	require.NotEmpty(t, health["timestamp"], "health response should include timestamp")
+	require.Equal(t, "healthy", health["status"], "health status should be healthy")
+	require.NotEmpty(t, health["time"], "health response should include time")
 }
 
 // TestE2E_CACertificateEndpoint tests the CA certificate endpoint
@@ -73,12 +73,12 @@ func TestE2E_CACertificateEndpoint(t *testing.T) {
 	// Fetch CA certificate
 	caCertPEM := getCACertificate(t, serverURL)
 
-	// Validate it's a valid PEM-encoded certificate
-	cert := validateCertificate(t, caCertPEM, caCertPEM) // Self-signed, so verify against itself
+	// Validate it's a valid CA certificate
+	cert := validateCACertificate(t, caCertPEM)
 
-	// Verify it's a CA certificate
-	require.True(t, cert.IsCA, "certificate should be a CA certificate")
-	require.Contains(t, cert.Subject.Organization, "Docker Builder CA", "CA subject should identify as Docker Builder CA")
+	// Verify CA subject
+	require.NotEmpty(t, cert.Subject.Organization, "CA should have organization set")
+	require.Contains(t, cert.Subject.Organization[0], "Docker Builder CA", "CA subject should identify as Docker Builder CA")
 }
 
 // TestE2E_CertificateIssuance tests the full certificate issuance flow with OIDC
