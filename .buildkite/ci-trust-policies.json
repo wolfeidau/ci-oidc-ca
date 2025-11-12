@@ -1,0 +1,13 @@
+{
+  "trust_policies": [
+    {
+      "name": "Buildkite CI - E2E Testing",
+      "issuer": "https://agent.buildkite.com/mark-at-wolfe-dot-id-dot-au",
+      "required_claims": {
+        "organization_slug": "mark-at-wolfe-dot-id-dot-au",
+        "pipeline_slug": "ci-oidc-ca"
+      },
+      "permissions": ["build", "test"]
+    }
+  ]
+}

@@ -25,7 +25,7 @@ steps:
         --no-cache \
         --file .buildkite/Dockerfile.build \
         --platform linux/amd64,linux/arm64 \
-        --tag "${BUILDKITE_HOSTED_REGISTRY_URL}/console-stream_base:dev" \
+        --tag "${BUILDKITE_HOSTED_REGISTRY_URL}/cci-oidc-ca_base:dev" \
         --progress plain .
 
   - group: ":mag: QA"
@@ -49,3 +49,8 @@ steps:
       - key: build
         label: ":hammer: build"
         command: make build
+
+      - key: e2e
+        label: ":test_tube: e2e"
+        command: make e2e
+        depends_on: [build]
