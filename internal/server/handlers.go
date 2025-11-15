@@ -32,20 +32,20 @@ func (s *Server) handleGetCACert(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleIssueCertificate(w http.ResponseWriter, r *http.Request) {
 	var req CertificateRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid request body: "+err.Error())
 		return
 	}
 
 	// Validate required fields
 	if req.CSR == "" {
-		writeError(w, http.StatusBadRequest, "csr field is required")
+		writeErrorResponse(w, http.StatusBadRequest, ErrCodeMissingField, "csr field is required")
 		return
 	}
 
 	// Get validated OIDC claims
 	claims, ok := auth.GetClaims(r.Context())
 	if !ok {
-		writeError(w, http.StatusInternalServerError, "failed to get OIDC claims")
+		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeMissingClaims, "failed to get OIDC claims")
 		return
 	}
 
@@ -61,8 +61,14 @@ func (s *Server) handleIssueCertificate(w http.ResponseWriter, r *http.Request) 
 	// Issue certificate
 	certPEM, err := s.ca.IssueClientCertificate(r.Context(), []byte(req.CSR), caClaims)
 	if err != nil {
+		// Check if this is a validation error (client's fault)
+		if validationErr, ok := ca.GetValidationError(err); ok {
+			writeErrorResponse(w, http.StatusBadRequest, validationErr.Code, validationErr.Message)
+			return
+		}
+		// Otherwise it's a server error
 		s.logger.Error("Failed to issue certificate", "error", err)
-		writeError(w, http.StatusInternalServerError, "failed to issue certificate")
+		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeCertificateIssuance, "failed to issue certificate")
 		return
 	}
 
@@ -91,7 +97,7 @@ func writeJSON(w http.ResponseWriter, status int, data any) {
 	}
 }
 
-// writeError writes a JSON error response
-func writeError(w http.ResponseWriter, status int, message string) {
-	writeJSON(w, status, map[string]string{"error": message})
+// writeErrorResponse writes a structured error response with code and message
+func writeErrorResponse(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, NewErrorResponse(code, message))
 }

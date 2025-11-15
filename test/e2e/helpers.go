@@ -155,6 +155,12 @@ type CertificateResponse struct {
 	ExpiresAt   string `json:"expires_at"`
 }
 
+// ErrorResponse represents a structured error response from the API
+type ErrorResponse struct {
+	Error string `json:"error"`
+	Code  string `json:"code"`
+}
+
 // issueCertificate calls the certificate issuance endpoint and returns the issued cert and CA cert
 func issueCertificate(t *testing.T, serverURL, csrPEM, oidcToken string) ([]byte, []byte) {
 	// Prepare request
@@ -344,4 +350,22 @@ func checkHealth(t *testing.T, serverURL string) map[string]interface{} {
 	require.NoError(t, err, "failed to parse health response")
 
 	return health
+}
+
+// parseErrorResponse parses and validates a structured error response
+func parseErrorResponse(t *testing.T, resp *http.Response) ErrorResponse {
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err, "failed to read error response body")
+
+	var errResp ErrorResponse
+	err = json.Unmarshal(body, &errResp)
+	require.NoError(t, err, "failed to unmarshal error response: %s", string(body))
+
+	// Validate that both error and code are present
+	require.NotEmpty(t, errResp.Error, "error message should not be empty")
+	require.NotEmpty(t, errResp.Code, "error code should not be empty")
+
+	t.Logf("Error response: code=%s, message=%s", errResp.Code, errResp.Error)
+
+	return errResp
 }

@@ -187,6 +187,47 @@ func TestE2E_MissingAuthToken(t *testing.T) {
 	require.Equal(t, http.StatusUnauthorized, resp.StatusCode, "missing auth token should result in 401")
 }
 
+// TestE2E_MissingCSRField tests that requests without CSR field are rejected
+func TestE2E_MissingCSRField(t *testing.T) {
+	// Only run this test in Buildkite where we have OIDC tokens
+	if os.Getenv("BUILDKITE") != "true" {
+		t.Skip("Not running in Buildkite, skipping OIDC test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	serverURL, cleanup := startTestServer(t, ctx, serverBinaryPath)
+	defer cleanup()
+
+	// Get OIDC token
+	oidcToken := getOIDCToken(t)
+
+	// Prepare request without CSR field
+	requestBody := map[string]string{}
+	requestJSON, err := json.Marshal(requestBody)
+	require.NoError(t, err)
+
+	// Make request
+	req, err := http.NewRequest("POST", serverURL+"/v1/certificates", bytes.NewReader(requestJSON))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+oidcToken)
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	// Should get bad request
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode, "missing CSR field should result in 400")
+
+	// Validate error response structure and code
+	errResp := parseErrorResponse(t, resp)
+	require.Equal(t, "MISSING_FIELD", errResp.Code, "error code should be MISSING_FIELD")
+	require.Contains(t, errResp.Error, "csr", "error message should mention CSR field")
+}
+
 // TestE2E_InvalidCSR tests that invalid CSRs are rejected
 func TestE2E_InvalidCSR(t *testing.T) {
 	// Only run this test in Buildkite where we have OIDC tokens
@@ -225,8 +266,12 @@ func TestE2E_InvalidCSR(t *testing.T) {
 	defer resp.Body.Close()
 
 	// Should get bad request
-	require.True(t, resp.StatusCode >= 400 && resp.StatusCode < 500,
-		fmt.Sprintf("invalid CSR should result in 4xx error, got %d", resp.StatusCode))
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode, "invalid CSR should result in 400")
+
+	// Validate error response structure and code
+	errResp := parseErrorResponse(t, resp)
+	require.Contains(t, []string{"INVALID_CSR_PEM", "INVALID_CSR_FORMAT", "INVALID_CSR_SIGNATURE"},
+		errResp.Code, "error code should be a CSR validation error")
 }
 
 // TestE2E_MultipleRequests tests that multiple certificate requests work
