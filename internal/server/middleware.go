@@ -45,7 +45,7 @@ func recoveryMiddleware(logger *slog.Logger) func(http.Handler) http.Handler {
 						"path", r.URL.Path,
 						"method", r.Method,
 					)
-					writeError(w, http.StatusInternalServerError, "internal server error")
+					writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "internal server error")
 				}
 			}()
 			next.ServeHTTP(w, r)

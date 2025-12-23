@@ -1,4 +1,4 @@
-.PHONY: build test lint lint-fix clean help
+.PHONY: build test lint lint-fix clean help e2e
 
 # Build variables
 BINARY_NAME=ci-oidc-ca
@@ -20,6 +20,7 @@ help:
 	@echo "Available targets:"
 	@echo "  build      - Build the server binary"
 	@echo "  test       - Run all tests"
+	@echo "  e2e        - Run end-to-end tests (requires build tag)"
 	@echo "  lint       - Run linters (golangci-lint)"
 	@echo "  lint-fix   - Run linters with auto-fix"
 	@echo "  clean      - Remove build artifacts"
@@ -73,3 +74,8 @@ all: lint test build
 
 ## check: Quick check (lint + test-short)
 check: lint test-short
+
+## e2e: Run end-to-end tests
+e2e:
+	@echo "Running E2E tests..."
+	$(GOTEST) -tags e2e -v -timeout 2m ./test/e2e/...

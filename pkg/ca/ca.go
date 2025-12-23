@@ -77,18 +77,18 @@ func (ca *CertificateAuthority) IssueClientCertificate(ctx context.Context, csr 
 	// Parse the CSR
 	block, _ := pem.Decode(csr)
 	if block == nil {
-		return nil, fmt.Errorf("failed to decode CSR PEM")
+		return nil, NewValidationError(ErrCodeInvalidCSRPEM, "failed to decode CSR PEM")
 	}
 
 	certReq, err := x509.ParseCertificateRequest(block.Bytes)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse CSR: %w", err)
+		return nil, NewValidationError(ErrCodeInvalidCSRFormat, fmt.Sprintf("failed to parse CSR: %v", err))
 	}
 
 	// Verify CSR signature
 	err = certReq.CheckSignature()
 	if err != nil {
-		return nil, fmt.Errorf("invalid CSR signature: %w", err)
+		return nil, NewValidationError(ErrCodeInvalidCSRSignature, fmt.Sprintf("invalid CSR signature: %v", err))
 	}
 
 	// Create certificate template
